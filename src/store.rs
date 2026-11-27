@@ -1,29 +1,64 @@
-use dashmap::{DashMap, mapref::entry::Entry};
-use std::{convert::Infallible, sync::Arc};
+use moka::future::Cache;
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+};
+use std::{str::FromStr, time::Duration};
 
 #[derive(Clone)]
 pub struct LinkStore {
-    links: Arc<DashMap<String, String>>,
+    pool: SqlitePool,
+    cache: Cache<String, String>,
 }
 
 impl LinkStore {
-    pub async fn open() -> Result<Self, Infallible> {
+    pub async fn open() -> Result<Self, Box<dyn std::error::Error>> {
+        let database_url =
+            std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://links.db".into());
+        let options = SqliteConnectOptions::from_str(&database_url)?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await?;
+        sqlx::migrate!().run(&pool).await?;
+
         Ok(Self {
-            links: Arc::new(DashMap::new()),
+            pool,
+            cache: Cache::new(10_000),
         })
     }
 
-    // true 表示写入成功，false 表示短码冲突，调用方可重新生成。
-    pub async fn insert(&self, code: &str, target: &str) -> Result<bool, Infallible> {
-        if let Entry::Vacant(entry) = self.links.entry(code.to_owned()) {
-            entry.insert(target.to_owned());
-            return Ok(true);
+    pub async fn insert(&self, code: &str, target: &str) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query!(
+            "INSERT INTO links (code, target_url) VALUES (?, ?) ON CONFLICT(code) DO NOTHING",
+            code,
+            target,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            return Ok(false);
         }
-        Ok(false)
+        // 写入已提交。即使缓存随后被清空，请求也可以从数据库读取。
+        self.cache.insert(code.to_owned(), target.to_owned()).await;
+        Ok(true)
     }
 
-    pub async fn get(&self, code: &str) -> Result<Option<String>, Infallible> {
-        // 在函数内复制 URL，DashMap 的分片锁随临时引用释放。
-        Ok(self.links.get(code).map(|entry| entry.value().clone()))
+    pub async fn get(&self, code: &str) -> Result<Option<String>, sqlx::Error> {
+        if let Some(target) = self.cache.get(code).await {
+            return Ok(Some(target));
+        }
+
+        let target = sqlx::query_scalar!("SELECT target_url FROM links WHERE code = ?", code)
+            .fetch_optional(&self.pool)
+            .await?;
+        if let Some(target) = &target {
+            self.cache.insert(code.to_owned(), target.clone()).await;
+        }
+        Ok(target)
     }
 }

@@ -1,2 +1,6 @@
 /target/
 /.idea/
+/links.db
+/links.db-wal
+/links.db-shm
+/links.db-journal

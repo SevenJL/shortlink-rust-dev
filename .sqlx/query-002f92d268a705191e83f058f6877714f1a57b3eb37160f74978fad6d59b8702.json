@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO links (code, target_url) VALUES (?, ?) ON CONFLICT(code) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "002f92d268a705191e83f058f6877714f1a57b3eb37160f74978fad6d59b8702"
+}

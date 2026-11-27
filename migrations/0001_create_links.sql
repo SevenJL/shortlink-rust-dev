@@ -1,0 +1,4 @@
+CREATE TABLE links (
+    code TEXT COLLATE BINARY NOT NULL PRIMARY KEY,
+    target_url TEXT NOT NULL
+);
