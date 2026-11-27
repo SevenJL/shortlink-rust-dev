@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
     http::{HeaderValue, StatusCode, header::LOCATION},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use rand::distr::{Alphanumeric, SampleString};
@@ -54,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "127.0.0.1:3000".into())
         .parse()?;
     let app = Router::new()
+        .route("/", get(index))
         .route("/shorten", post(shorten))
         .route("/{code}", get(redirect))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -63,6 +64,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Listening on http://{}", listener.local_addr()?);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn index() -> Html<&'static str> {
+    Html(include_str!("../web/index.html"))
 }
 
 async fn shorten(
