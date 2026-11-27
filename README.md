@@ -13,13 +13,16 @@
 
 调用方把服务地址和短码拼成短链接，例如 `http://127.0.0.1:3000/aB39xZ`。Axum 0.8 用 `/{code}` 注册路径参数。这里显式设置 `302` 和 `Location`，因为 Axum 的 `Redirect::temporary` 返回 `307`。 [Axum 路由](https://docs.rs/axum/0.8.8/axum/routing/struct.Router.html) · [Axum Redirect](https://docs.rs/axum/latest/axum/response/struct.Redirect.html)
 
-服务去掉 URL 首尾空白，接受能解析为带主机名的 `http` 或 `https` URL，并保存解析后的序列化结果。清理后和序列化后的 URL 均须在 2048 字节以内，请求体上限为 16 KiB。重复提交同一 URL 会创建新的短码。
+服务去掉 URL 首尾空白，接受带主机名且不含用户名或密码的 `http` 或 `https` URL，并保存解析后的序列化结果。清理后和序列化后的 URL 均须在 2048 字节以内，请求体上限为 16 KiB。重复提交同一 URL 会创建新的短码。
 
 | HTTP 状态 | JSON `error` | 触发条件 |
 | --- | --- | --- |
 | `400` | `invalid_url` | URL 不符合要求 |
 | `400` / `413` / `415` / `422` | `invalid_request_body` | JSON 语法错误、请求体超限、缺少 JSON 媒体类型、JSON 字段缺失或类型错误 |
 | `404` | `code_not_found` | 短码格式错误或查不到映射 |
+| `400` | `invalid_host` | 服务监听回环地址时，请求使用了非本机 Host |
+| `408` | `request_body_timeout` | 创建请求的请求体在 5 秒内未读完 |
+| `429` | `creation_rate_limited` / `creation_busy` | 创建请求触发频率或并发上限，响应包含 `Retry-After` |
 | `503` | `code_generation_exhausted` | 8 次生成尝试均遇到短码冲突 |
 | `500` | `storage_error` / `invalid_stored_url` | 存储操作失败，或已有记录无法构造 `Location` 响应头 |
 
@@ -244,7 +247,7 @@ cargo run
 
 ```toml
 moka = { version = "0.12", features = ["future"] }
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
 ```
 
 ### `migrations/0001_create_links.sql`
@@ -330,7 +333,7 @@ impl LinkStore {
 首次使用数据库进行编译期检查之前，先在开发库建表。`query!` 和 `query_scalar!` 在编译期读取开发库的查询元数据。SQLite 使用 `?` 绑定参数，`fetch_optional()` 把零行结果表示为 `None`。`migrate!()` 会将迁移打包进二进制文件，服务在开始监听前给运行库应用待执行迁移。 [SQLx 查询宏](https://docs.rs/sqlx/0.8.6/sqlx/macro.query.html) · [SQLx 迁移宏](https://docs.rs/sqlx/0.8.6/sqlx/macro.migrate.html)
 
 ```powershell
-cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features sqlite
+cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features sqlite
 $env:DATABASE_URL = 'sqlite://links.db'
 sqlx database create
 sqlx migrate run
@@ -382,6 +385,8 @@ curl.exe -i "$base/bad-code"
 | 重启服务后执行 `curl.exe -i $short` | 第一版返回 `404`。第二版第一次访问就返回 `302`，后续访问可命中缓存 |
 
 ## 5. 性能对比
+
+本节的历史压测基于表中的提交，早于下文的安全加固。当前版本对创建请求实施限流，按相同并发参数运行会触发 `429`。复查历史数据时请使用对应的提交。
 
 在同步阻塞的线程池模型中，请求等待 I/O 时仍占用工作线程。在 Tokio 中，任务等待异步网络或数据库操作时可以让出工作线程，由运行时调度其他任务。这个差异可用并发压测观察，具体吞吐量取决于访问模式和存储成本。 [Tokio 并发模型](https://tokio.rs/tokio/tutorial/spawning#concurrency)
 
@@ -484,3 +489,10 @@ oha 的 `--urls-from-file` 会为每个请求随机抽取 URL。这里用同一�
 | 第二版重启后链接丢失 | 确认启动目录和 `DATABASE_URL` 指向原来的数据库文件。容器部署需要为数据库目录挂载持久卷 |
 
 6 位 Base62 短码共有 `62⁶ = 56,800,235,584` 个组合。随机抽取仍可能发生碰撞，由 `DashMap::entry` 或 SQLite 主键兜底。短码用于定位公开链接，知道短码即可访问。样例默认监听回环地址。公网部署需要为创建接口设置限流，并为用户提交的链接准备举报和下架流程。目标站点由浏览器或 HTTP 客户端访问。
+
+### 当前版本的安全防护
+
+- 本机监听模式只接受 `localhost` 或回环 IP 作为 Host。创建接口以 TCP 对端 IP 计数，60 秒窗口内每个来源最多 60 次、每个进程最多 600 次，同时最多处理 16 个创建请求。
+- 首页用内容安全策略限制脚本、样式和连接来源，并禁止被其他网页嵌入。跳转响应不缓存，也不向目标页面发送来源地址。
+- 对外提供服务时，短链接仍可指向外部站点。公网部署应在入口对创建接口加身份验证或可信域名白名单，并配置连接限额和存储配额。反向代理连接回环上游时应转发本机 Host，并在入口按真实客户端限流。
+- SQLite 使用应用自行创建和管理的数据库文件。当前锁定 SQLx 0.9.1 和 `libsqlite3-sys` 0.40.0，后者包含 SQLite 依赖安全修复。 [RustSec RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html)

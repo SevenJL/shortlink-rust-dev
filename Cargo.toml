@@ -8,6 +8,6 @@ axum = "0.8"
 moka = { version = "0.12", features = ["future"] }
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 url = "2"
