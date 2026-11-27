@@ -9,10 +9,17 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use axum_server::tls_rustls::RustlsConfig;
 use rand::distr::{Alphanumeric, SampleString};
 use security::CreationLimits;
 use serde::{Deserialize, Serialize};
-use std::{fmt::Display, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    fmt::Display,
+    io,
+    net::{SocketAddr, TcpListener},
+    sync::Arc,
+    time::Duration,
+};
 use store::LinkStore;
 use url::Url;
 
@@ -88,6 +95,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr: SocketAddr = std::env::var("APP_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:3000".into())
         .parse()?;
+    let cert =
+        std::env::var_os("TLS_CERT_PATH").unwrap_or_else(|| ".tls/localhost-cert.pem".into());
+    let key = std::env::var_os("TLS_KEY_PATH").unwrap_or_else(|| ".tls/localhost-key.pem".into());
+    let tls = RustlsConfig::from_pem_file(&cert, &key)
+        .await
+        .map_err(|error| {
+            io::Error::other(format!(
+                "Cannot load TLS files. Check TLS_CERT_PATH and TLS_KEY_PATH: {error}"
+            ))
+        })?;
+
     let app = Router::new()
         .route("/", get(index))
         .route("/assets/app.css", get(stylesheet))
@@ -104,13 +122,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             creation: Arc::new(CreationLimits::new()),
         });
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("Listening on http://{}", listener.local_addr()?);
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    let listener = TcpListener::bind(addr)?;
+    let bound_addr = listener.local_addr()?;
+    let server = axum_server::from_tcp_rustls(listener, tls)?;
+    println!("Listening on https://{bound_addr}");
+    server
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+        .await?;
     Ok(())
 }
 

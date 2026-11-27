@@ -1,5 +1,6 @@
 /target/
 /.idea/
+/.tls/
 /links.db
 /links.db-wal
 /links.db-shm

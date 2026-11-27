@@ -2,6 +2,25 @@
 
 用 Axum 和 Tokio 实现两个 HTTP 接口。第一版用 `DashMap` 保存短码映射，跑通请求提取、状态共享、并发写入和 302 跳转。第二版用 SQLx 和 SQLite 持久化映射，并用进程内缓存加速跳转。两个阶段共用同一份 HTTP 层代码。
 
+## 运行当前 HTTPS 版本
+
+当前仓库的监听器只接受 HTTPS。首页、静态资源、`POST /shorten` 和短码跳转都是同源 HTTPS 请求。TLS 保护请求路径、短码、查询参数、请求体中的长链接，以及响应中的短码和 `Location`。
+
+首次运行时用 OpenSSL 生成本机开发证书。如果证书已经存在，可以直接运行 `cargo run --locked`。以下命令使用 Git for Windows 附带的 OpenSSL。
+
+```powershell
+$openssl = 'C:\Program Files\Git\usr\bin\openssl.exe'
+New-Item -ItemType Directory -Path .tls -Force | Out-Null
+& $openssl req -x509 -newkey rsa:3072 -sha256 -days 90 -noenc `
+  -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1' `
+  -addext 'basicConstraints=critical,CA:FALSE' `
+  -addext 'keyUsage=critical,digitalSignature,keyEncipherment' -addext 'extendedKeyUsage=serverAuth' `
+  -out .tls/localhost-cert.pem -keyout .tls/localhost-key.pem
+cargo run --locked
+```
+
+启动后访问 `https://127.0.0.1:3000/`。浏览器需要信任这份本机证书，命令行测试可用 `curl.exe --cacert .tls/localhost-cert.pem` 单独指定信任的证书。默认目录 `.tls/` 已由 Git 忽略。部署时用 `TLS_CERT_PATH` 和 `TLS_KEY_PATH` 指定与访问域名匹配、受客户端信任的 PEM 证书链及私钥。以前生成的短码可以通过 `https://` 地址继续访问。 [Axum Server 的 Rustls 配置](https://docs.rs/axum-server/0.9.2/axum_server/tls_rustls/struct.RustlsConfig.html)
+
 ## 1. 接口约定
 
 默认监听 `127.0.0.1:3000`。可以通过环境变量 `APP_ADDR` 修改监听地址。
@@ -11,7 +30,7 @@
 | `POST /shorten` | `Content-Type: application/json`，请求体 `{"url":"https://example.com/docs?a=1"}` | `201 Created`，响应体 `{"code":"aB39xZ"}` |
 | `GET /{code}` | 6 位区分大小写的 ASCII 字母或数字 | `302 Found`，`Location: https://example.com/docs?a=1`，响应体为空 |
 
-调用方把服务地址和短码拼成短链接，例如 `http://127.0.0.1:3000/aB39xZ`。Axum 0.8 用 `/{code}` 注册路径参数。这里显式设置 `302` 和 `Location`，因为 Axum 的 `Redirect::temporary` 返回 `307`。 [Axum 路由](https://docs.rs/axum/0.8.8/axum/routing/struct.Router.html) · [Axum Redirect](https://docs.rs/axum/latest/axum/response/struct.Redirect.html)
+调用方把服务地址和短码拼成短链接，例如 `https://127.0.0.1:3000/aB39xZ`。Axum 0.8 用 `/{code}` 注册路径参数。这里显式设置 `302` 和 `Location`，因为 Axum 的 `Redirect::temporary` 返回 `307`。 [Axum 路由](https://docs.rs/axum/0.8.8/axum/routing/struct.Router.html) · [Axum Redirect](https://docs.rs/axum/latest/axum/response/struct.Redirect.html)
 
 服务去掉 URL 首尾空白，接受带主机名且不含用户名或密码的 `http` 或 `https` URL，并保存解析后的序列化结果。清理后和序列化后的 URL 均须在 2048 字节以内，请求体上限为 16 KiB。重复提交同一 URL 会创建新的短码。
 
@@ -30,7 +49,7 @@
 
 ## 2. 第一版 · DashMap 内存存储
 
-以下命令使用 PowerShell。准备支持 Rust 2024 edition 的稳定版工具链和 `curl.exe`。
+以下两个阶段适合在新项目中逐步练习。当前仓库的启动方式见上面的 HTTPS 配置。准备支持 Rust 2024 edition 的稳定版工具链和 `curl.exe`。
 
 ```powershell
 rustc --version
@@ -360,16 +379,18 @@ Remove-Item Env:SQLX_OFFLINE
 在另一个 PowerShell 窗口中运行。保留 `$short`，以便重启后继续验证同一个链接。
 
 ```powershell
-$base = 'http://127.0.0.1:3000'
+$base = 'https://127.0.0.1:3000'
+$cert = '.tls/localhost-cert.pem'
 $target = 'https://example.com/docs?a=1'
 $body = @{ url = $target } | ConvertTo-Json -Compress
-$response = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$base/shorten" -ContentType 'application/json' -Body $body
-if ($response.StatusCode -ne 201) { throw 'Expected HTTP 201' }
-$created = $response.Content | ConvertFrom-Json
+$response = @($body | curl.exe --silent --show-error --fail --cacert $cert `
+  -H 'Content-Type: application/json' --data-binary '@-' --write-out "`n%{http_code}" "$base/shorten")
+if ($LASTEXITCODE -ne 0 -or $response[-1] -ne '201') { throw 'Expected HTTP 201' }
+$created = $response[0] | ConvertFrom-Json
 if ($created.code -cnotmatch '^[A-Za-z0-9]{6}$') { throw 'Invalid short code' }
 $short = "$base/$($created.code)"
-curl.exe -i $short
-curl.exe -i "$base/bad-code"
+curl.exe --cacert $cert -i $short
+curl.exe --cacert $cert -i "$base/bad-code"
 ```
 
 首个 `curl.exe` 应显示 `HTTP/1.1 302 Found` 与 `location: https://example.com/docs?a=1`。第二个应显示 `404 Not Found` 和 `code_not_found`。使用 `-i` 查看原始跳转响应，curl 默认停在该响应。
